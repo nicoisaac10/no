@@ -65,7 +65,80 @@ function bytes(s){return new TextEncoder().encode(s)}
 function chunk(name,parts){let size=parts.reduce((s,p)=>s+p.length,0);return [bytes(name),u32(size),...parts,...(size%2?[new Uint8Array(1)]:[])];}
 function frameChunks(raw){let v=new DataView(raw.buffer,raw.byteOffset,raw.byteLength),parts=[];for(let p=12;p+8<=raw.length;){let name=String.fromCharCode(...raw.subarray(p,p+4)),size=v.getUint32(p+4,true),end=p+8+size+(size%2);if(end>raw.length)throw Error('Frame WebP inválido.');if(['VP8 ','VP8L','ALPH'].includes(name))parts.push(raw.subarray(p,end));p=end;}if(!parts.length)throw Error('Navegador não gerou WebP.');return parts;}
 function packWebP(w,h,frames){let parts=[...chunk('VP8X',[new Uint8Array([2,0,0,0]),u24(w-1),u24(h-1)]),...chunk('ANIM',[new Uint8Array(6)])];for(let f of frames)parts.push(...chunk('ANMF',[u24(0),u24(0),u24(w-1),u24(h-1),u24(f.duration),new Uint8Array([2]),...frameChunks(f.raw)]));let size=4+parts.reduce((s,p)=>s+p.length,0);return new Blob([bytes('RIFF'),u32(size),bytes('WEBP'),...parts],{type:'image/webp'});}
-async function animatedShare(d,scale){let gifs=d.a.filter(n=>n.type==='image'&&/^data:image\/gif[;,]/i.test(n.src));if(!gifs.length){let c=await makeCanvas(d,scale,true);return c.toDataURL('image/webp',.9);}if(typeof ImageDecoder==='undefined'||!await ImageDecoder.isTypeSupported('image/gif'))throw Error('Para compartilhar GIFs, abra o nó. no Chrome ou Edge atualizado.');let tracks=[],cache=new Map(),frames=new Map();try{for(let n of gifs){let data=await(await fetch(n.src)).arrayBuffer(),decoder=new ImageDecoder({data,type:'image/gif'}),t={n,decoder,ends:[],total:0,index:-1,frame:null};tracks.push(t);await decoder.tracks.ready;let count=decoder.tracks.selectedTrack.frameCount;if(count>600)throw Error('GIF muito longo para compartilhar. Reduza a duração do GIF.');for(let i=0;i<count;i++){let r=await decoder.decode({frameIndex:i}),ms=Math.max(20,Math.round((r.image.duration||100000)/1000));r.image.close();t.total+=ms;t.ends.push(t.total);}}let duration=Math.min(20000,Math.max(...tracks.map(t=>t.total))),times=new Set([0,duration]);for(let t of tracks)for(let base=0;base<duration;base+=t.total)for(let end of t.ends)if(base+end<duration)times.add(base+end);let marks=[...times].sort((a,b)=>a-b);if(marks.length>121)marks=Array.from({length:121},(_,i)=>Math.round(i*duration/120));let s=Math.min(scale,2400/d.w,2400/d.h,Math.sqrt(1400000/(d.w*d.h)));for(let attempt=0;attempt<2;attempt++){let output=[],total=0,c=null;for(let i=0;i<marks.length-1;i++){let now=marks[i];for(let t of tracks){let index=t.ends.findIndex(end=>end>now%t.total);if(index!==t.index){t.frame?.close();t.frame=(await t.decoder.decode({frameIndex:index})).image;t.index=index;}frames.set(t.n.id,t.frame);}if(c)c.width=c.height=1;c=await makeCanvas(d,s,true,frames,cache);let blob=await new Promise(r=>c.toBlob(r,'image/webp',attempt?.60:.75));if(!blob||blob.type!=='image/webp')throw Error('Falha ao gerar animação WebP.');let raw=new Uint8Array(await blob.arrayBuffer());output.push({raw,duration:marks[i+1]-now});total+=raw.length;if(total>14500000)break;if(i%5===0)$('shareStatus').textContent='Preparando animação… '+Math.round(100*(i+1)/(marks.length-1))+'%';}if(output.length===marks.length-1&&total<=14500000)return await readData(packWebP(c.width,c.height,output));s*=.65;}throw Error('Animação grande demais para compartilhar. Use menos GIFs ou reduza suas dimensões.');}finally{for(let t of tracks){t.frame?.close();t.decoder.close();}}}
+function gifTiming(data){
+  const a=new Uint8Array(data),ends=[];let p=13,total=0,delay=100;
+  const bad=()=>{throw Error('GIF inválido ou incompleto.')};
+  if(a.length<13||String.fromCharCode(...a.subarray(0,3))!=='GIF')bad();
+  if(a[10]&128)p+=3*(1<<((a[10]&7)+1));
+  function blocks(){while(p<a.length){let n=a[p++];if(!n)return;p+=n;if(p>a.length)bad();}bad();}
+  while(p<a.length){
+    const tag=a[p++];
+    if(tag===0x3b)break;
+    if(tag===0x21){
+      const kind=a[p++];
+      if(kind===0xf9){if(a[p]!==4||p+6>a.length)bad();const cs=a[p+2]+256*a[p+3];delay=cs?Math.max(20,cs*10):100;}
+      blocks();
+      if(kind===0x01)delay=100;
+    }else if(tag===0x2c){
+      if(p+9>a.length)bad();const flags=a[p+8];p+=9;
+      if(flags&128)p+=3*(1<<((flags&7)+1));
+      if(p>=a.length)bad();p++;blocks();total+=delay;ends.push(total);delay=100;
+    }else bad();
+  }
+  if(!ends.length)bad();return {ends,total};
+}
+function animationMarks(tracks,duration,budget){
+  const estimated=tracks.reduce((sum,t)=>sum+Math.ceil(duration/t.total)*t.ends.length,0);
+  if(estimated<=budget){
+    const points=new Set([0,duration]);
+    for(const t of tracks)for(let base=0;base<duration;base+=t.total)for(const e of t.ends)if(base+e<duration)points.add(base+e);
+    const result=[...points].sort((a,b)=>a-b);
+    if(result.length<=budget+1&&result.every((v,i)=>!i||v-result[i-1]<=0xffffff))return result;
+  }
+  const count=Math.max(1,Math.ceil(duration/0xffffff),Math.min(budget,Math.ceil(duration/20)));
+  return Array.from({length:count+1},(_,i)=>Math.round(i*duration/count));
+}
+function frameAt(t,time){const now=time%t.total;let l=0,r=t.ends.length-1;while(l<r){const m=(l+r)>>1;if(t.ends[m]>now)r=m;else l=m+1;}return l;}
+async function animatedShare(d,scale){
+  const gifs=d.a.filter(n=>n.type==='image'&&/^data:image\/gif[;,]/i.test(n.src));
+  if(!gifs.length){let c=await makeCanvas(d,scale,true);try{return c.toDataURL('image/webp',.9)}finally{c.width=c.height=1}}
+  if(typeof ImageDecoder==='undefined'||!await ImageDecoder.isTypeSupported('image/gif'))throw Error('Para compartilhar GIFs, abra o nó. no Chrome ou Edge atualizado.');
+  const tracks=[],cache=new Map(),frames=new Map();
+  try{
+    for(const n of gifs){
+      $('shareStatus').textContent='Lendo animações…';
+      const data=await(await fetch(n.src)).arrayBuffer(),timing=gifTiming(data);
+      const decoder=new ImageDecoder({data,type:'image/gif'}),t={n,decoder,...timing,index:-1,frame:null};
+      tracks.push(t);await decoder.tracks.ready;
+      const count=decoder.tracks.selectedTrack.frameCount;
+      if(count!==t.ends.length)throw Error('Não foi possível ler todos os quadros deste GIF.');
+    }
+    const duration=Math.max(...tracks.map(t=>t.total));
+    let s=Math.min(scale,2400/d.w,2400/d.h,Math.sqrt(1400000/(d.w*d.h)));
+    const budgets=[180,120,80,48],qualities=[.75,.65,.55,.5];
+    for(let attempt=0;attempt<budgets.length;attempt++){
+      const marks=animationMarks(tracks,duration,budgets[attempt]);
+      const output=[];let total=0,c=null,w=0,h=0;
+      try{
+        for(let i=0;i<marks.length-1;i++){
+          const now=marks[i];
+          for(const t of tracks){const index=frameAt(t,now);if(index!==t.index){t.frame?.close();t.frame=null;t.frame=(await t.decoder.decode({frameIndex:index})).image;t.index=index;}frames.set(t.n.id,t.frame);}
+          if(c)c.width=c.height=1;
+          c=await makeCanvas(d,s,true,frames,cache);w=c.width;h=c.height;
+          const blob=await new Promise(r=>c.toBlob(r,'image/webp',qualities[attempt]));
+          if(!blob||blob.type!=='image/webp')throw Error('Falha ao gerar animação WebP.');
+          const raw=new Uint8Array(await blob.arrayBuffer());total+=raw.length;
+          if(total>14000000)break;
+          output.push({raw,duration:marks[i+1]-now});
+          if(i%5===0)$('shareStatus').textContent='Preparando animação… '+Math.round(100*(i+1)/(marks.length-1))+'%';
+        }
+        if(output.length===marks.length-1&&total<=14000000)return await readData(packWebP(w,h,output));
+      }finally{if(c)c.width=c.height=1;}
+      s*=.68;
+    }
+    throw Error('O board excede o limite de compartilhamento. Tente publicar uma seleção menor de referências em um board separado.');
+  }finally{for(const t of tracks){t.frame?.close();t.decoder.close();}frames.clear();cache.clear();}
+}
 
 
 const $=id=>document.getElementById(id), view=$('view'), world=$('world'), nodes=$('nodes'), wires=$('wires');let board={title:'Sem título',items:[],edges:[]},camera={x:0,y:0,z:1},selected=new Set(),selectedEdge=null,tool='select',startWire=null,drag=null,space=false,lastClick=null,undo=[],redo=[],db=null;const uid=()=>crypto.randomUUID?.()||Math.random().toString(36).slice(2),clone=x=>({...x,items:x.items.map(n=>({...n})),edges:x.edges.map(e=>({...e}))});function checkpoint(){undo.push(clone(board));if(undo.length>HISTORY_LIMIT)undo.shift();redo=[]}function status(s){$('saveStatus').textContent=s}function save(){scheduleSave()}function change(){render();save()}function pos(e){let r=view.getBoundingClientRect();return{x:(e.clientX-r.left-camera.x)/camera.z,y:(e.clientY-r.top-camera.y)/camera.z}}function center(){return{x:(view.clientWidth/2-camera.x)/camera.z,y:(view.clientHeight/2-camera.y)/camera.z}}function transform(){world.style.transform=`translate(${camera.x}px,${camera.y}px) scale(${camera.z})`;view.style.backgroundSize=`${20*camera.z}px ${20*camera.z}px`;view.style.backgroundPosition=`${camera.x}px ${camera.y}px`;$('zoom').textContent=Math.round(camera.z*100)+'%'}function item(id){return board.items.find(n=>n.id===id)}function setTool(t){lastClick=null;tool=t;startWire=null;selectedEdge=null;document.querySelectorAll('[data-tool]').forEach(b=>b.classList.toggle('active',b.dataset.tool===t));$('hint').textContent=t==='wire'?'Clique em um elemento e depois em outro para conectar.':'V selecionar · Espaço navegar · C conectar · Delete excluir · Duplo clique editar';render()}
