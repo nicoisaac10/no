@@ -164,7 +164,7 @@ $('share').onclick=()=>{finishEdit();$('shareDialog').showModal()};
 const SHARE_V2_TYPES=new Set(['image/gif','image/jpeg','image/png','image/webp','image/avif']);
 const SHARE_ASSET_MAX=24*1024*1024,SHARE_TOTAL_MAX=150*1024*1024;
 async function shareV2Available(server){
-  const response=await fetch(server.origin+'/v2/health',{cache:'no-store'});
+  let response;try{response=await fetch(server.origin+'/v2/health',{cache:'no-store'})}catch{return false} // Legacy Worker has no CORS on this route.
   if(response.status===404)return false;
   if(!response.ok)throw Error('Serviço de compartilhamento indisponível ('+response.status+').');
   try{return (await response.json()).version===2}catch{return false}
