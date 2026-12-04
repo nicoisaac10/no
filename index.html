@@ -160,7 +160,78 @@ function pdfBlob(c){let raw=atob(c.toDataURL('image/jpeg',.95).split(',')[1]),im
 async function doExport(kind){let buttons=['exportPNG','exportPDF','exportHTML'];buttons.forEach(id=>$(id).disabled=true);try{$('exportMessage').textContent='Gerando arquivo…';let d=exportData(),c=await makeCanvas(d,Number($('exportScale').value),kind==='pdf');if(kind==='png'){let blob=await new Promise(r=>c.toBlob(r,'image/png'));if(!blob)throw Error('Falha ao gerar imagem.');downloadBlob(blob,'png')}else if(kind==='pdf')downloadBlob(pdfBlob(c),'pdf');else{let title=board.title.replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));let html=`<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} — nó.</title><style>body{margin:0;background:${d.theme==='dark'?'#222':'#eaeae8'};font:14px system-ui;color:${d.theme==='dark'?'#eee':'#222'}}header{position:sticky;top:0;padding:12px;background:inherit;display:flex;align-items:center;gap:10px}header span{flex:1}button{font:inherit;padding:7px}img{display:block;margin:auto;max-width:100%;height:auto}body.full img{max-width:none;margin:0}</style><header><b>nó.</b><span>${title}</span><button onclick="document.body.classList.toggle('full')">Ajustar / 100%</button></header><img alt="Moodboard" src="${c.toDataURL('image/png')}"></html>`;downloadBlob(new Blob([html],{type:'text/html'}),'html')}$('exportMessage').textContent='Arquivo gerado.'}catch(e){$('exportMessage').textContent=e.message||'Falha na exportação.'}finally{buttons.forEach(id=>$(id).disabled=false)}}$('exportPNG').onclick=()=>doExport('png');$('exportPDF').onclick=()=>doExport('pdf');$('exportHTML').onclick=()=>doExport('html');
 
 $('share').onclick=()=>{finishEdit();$('shareDialog').showModal()};
-$('publishBoard').onclick=async()=>{let btn=$('publishBoard');btn.disabled=true;$('shareLink').hidden=$('copyShare').hidden=true;try{let server=new URL('https://no-share.nicolasisaacnogueiraperez.workers.dev');if(!board.items.length)throw Error('Adicione referências antes de compartilhar.');$('shareStatus').textContent='Preparando cópia…';let old=$('exportArea').value,d;try{$('exportArea').value='all';d=exportData()}finally{$('exportArea').value=old}let scale=Math.min(2,8192/d.w,8192/d.h,Math.sqrt(16000000/(d.w*d.h)));let image=await animatedShare(d,scale);let payload=JSON.stringify({title:board.title.slice(0,200),image,dark:d.theme==='dark'});if(new TextEncoder().encode(payload).length>20000000)throw Error('Board muito grande para publicação.');$('shareStatus').textContent='Publicando…';let r=await fetch(server.origin+'/publish',{method:'POST',headers:{'Content-Type':'application/json'},body:payload});if(!r.ok)throw Error('Não foi possível publicar ('+r.status+'). Confira a configuração.');let result=await r.json();$('shareLink').value=result.url;$('shareLink').hidden=$('copyShare').hidden=false;$('shareStatus').textContent='Link pronto. Esta cópia não acompanha alterações futuras.'}catch(e){$('shareStatus').textContent=e.message}finally{btn.disabled=false}};
+// V3.8.2: independent original assets, no mutation to the local board.
+const SHARE_V2_TYPES=new Set(['image/gif','image/jpeg','image/png','image/webp','image/avif']);
+const SHARE_ASSET_MAX=24*1024*1024,SHARE_TOTAL_MAX=150*1024*1024;
+async function shareV2Available(server){
+  const response=await fetch(server.origin+'/v2/health',{cache:'no-store'});
+  if(response.status===404)return false;
+  if(!response.ok)throw Error('Serviço de compartilhamento indisponível ('+response.status+').');
+  try{return (await response.json()).version===2}catch{return false}
+}
+async function shareImageBlob(src){
+  if(typeof src!=='string'||!/^data:image\//i.test(src))throw Error('Referência de imagem inválida.');
+  let blob=await(await fetch(src)).blob();
+  if(!SHARE_V2_TYPES.has(blob.type)){
+    const im=new Image(),url=URL.createObjectURL(blob);
+    try{im.src=url;await im.decode();const ratio=Math.min(1,2560/Math.max(im.naturalWidth,im.naturalHeight));const c=document.createElement('canvas');c.width=Math.max(1,Math.round(im.naturalWidth*ratio));c.height=Math.max(1,Math.round(im.naturalHeight*ratio));c.getContext('2d').drawImage(im,0,0,c.width,c.height);try{blob=await new Promise(r=>c.toBlob(r,'image/png'))}finally{c.width=c.height=1}}
+    finally{URL.revokeObjectURL(url)}
+  }
+  if(!blob||!SHARE_V2_TYPES.has(blob.type))throw Error('Não foi possível preparar uma referência.');
+  if(blob.size>SHARE_ASSET_MAX)throw Error('Uma referência excede 24 MiB. Reduza apenas essa imagem para compartilhar.');
+  return blob;
+}
+async function publishStructured(server,snapshot,dark,dots,progress){
+  if(snapshot.items.length>2000||snapshot.edges.length>6000)throw Error('O board excede o limite de elementos para compartilhar.');
+  const sources=[...new Set(snapshot.items.filter(n=>n.type==='image').map(n=>n.src))];
+  let estimate=0;
+  for(const src of sources){if(typeof src!=='string'||!/^data:image\//i.test(src))throw Error('Referência de imagem inválida.');const comma=src.indexOf(',');if(comma<0)throw Error('Imagem inválida.');const bytes=Math.ceil((src.length-comma-1)*.75);if(bytes>SHARE_ASSET_MAX+3)throw Error('Uma referência excede 24 MiB. Reduza apenas essa imagem para compartilhar.');estimate+=bytes;}
+  if(estimate>SHARE_TOTAL_MAX)throw Error('O board excede 150 MiB em referências.');
+  const ids=new Map();let uploaded=0;
+  for(const src of sources){
+    progress('Publicando referências… '+(ids.size+1)+' de '+sources.length);
+    const blob=await shareImageBlob(src);uploaded+=blob.size;if(uploaded>SHARE_TOTAL_MAX)throw Error('O board excede 150 MiB em referências.');
+    const response=await fetch(server.origin+'/v2/asset',{method:'POST',headers:{'Content-Type':blob.type},body:blob});
+    if(!response.ok)throw Error('Falha ao publicar uma referência ('+response.status+'). '+(await response.text()).slice(0,120));
+    const data=await response.json();if(!/^[a-f0-9-]{36}$/i.test(data.id||''))throw Error('Resposta inválida do serviço.');
+    ids.set(src,data.id);
+  }
+  const items=snapshot.items.map(n=>{const item={id:n.id,type:n.type,x:n.x,y:n.y,w:n.w,h:n.h};if(n.type==='image')item.asset=ids.get(n.src);else{item.text=n.text||'';if(n.type==='swatch')item.color=n.color;}return item;});
+  const payload=JSON.stringify({title:snapshot.title,dark,dots,items,edges:snapshot.edges.map(e=>({a:e.a,b:e.b}))});
+  if(new TextEncoder().encode(payload).length>2*1024*1024)throw Error('O board excede o limite de textos e elementos.');
+  progress('Publicando composição…');
+  const response=await fetch(server.origin+'/v2/publish',{method:'POST',headers:{'Content-Type':'application/json'},body:payload});
+  if(!response.ok)throw Error('Falha ao publicar o board ('+response.status+').');
+  const result=await response.json();if(typeof result.url!=='string'||!result.url.startsWith(server.origin+'/b/'))throw Error('Link inválido recebido.');
+  return result.url;
+}
+$('publishBoard').onclick=async()=>{
+  let btn=$('publishBoard');btn.disabled=true;$('shareLink').hidden=$('copyShare').hidden=true;
+  const progress=s=>$('shareStatus').textContent=s;
+  try{
+    finishEdit();const server=new URL('https://no-share.nicolasisaacnogueiraperez.workers.dev');
+    if(!board.items.length)throw Error('Adicione referências antes de compartilhar.');
+    const snapshot=clone(board),dark=document.body.classList.contains('dark'),dots=$('exportDots').checked;
+    progress('Verificando serviço…');
+    const modern=await shareV2Available(server);
+    let url;
+    if(modern){
+      url=await publishStructured(server,snapshot,dark,dots,progress);
+    }else{
+      progress('Serviço antigo: gerando cópia compactada…');
+      let old=$('exportArea').value,d;try{$('exportArea').value='all';d=exportData()}finally{$('exportArea').value=old}
+      let scale=Math.min(2,8192/d.w,8192/d.h,Math.sqrt(16000000/(d.w*d.h)));
+      let image=await animatedShare(d,scale),payload=JSON.stringify({title:board.title.slice(0,200),image,dark:d.theme==='dark'});
+      if(new TextEncoder().encode(payload).length>20000000)throw Error('Board muito grande para publicação.');
+      progress('Publicando formato anterior…');
+      let r=await fetch(server.origin+'/publish',{method:'POST',headers:{'Content-Type':'application/json'},body:payload});
+      if(!r.ok)throw Error('Não foi possível publicar ('+r.status+').');
+      url=(await r.json()).url;
+    }
+    $('shareLink').value=url;$('shareLink').hidden=$('copyShare').hidden=false;
+    progress(modern?'Link pronto · referências e GIFs individuais.':'Link pronto no formato anterior. Atualização do serviço ainda pendente.');
+  }catch(e){progress(e.message)}finally{btn.disabled=false}
+};
 $('copyShare').onclick=async()=>{try{await navigator.clipboard.writeText($('shareLink').value);$('shareStatus').textContent='Link copiado.'}catch{$('shareLink').select();$('shareStatus').textContent='Copie o link selecionado.'}};
 initOrganize();
 </script></html>
